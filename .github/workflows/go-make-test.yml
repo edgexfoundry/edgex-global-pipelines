@@ -1,6 +1,11 @@
 name: Golang Make Test
 on:
   workflow_call:
+    inputs:
+      apt-packages:
+        description: Space-separated apt packages to install before testing (e.g. libzmq3-dev)
+        type: string
+        default: ''
 
 jobs:
   test:
@@ -9,6 +14,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.apt-packages != ''
+        env:
+          APT_PACKAGES: ${{ inputs.apt-packages }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
