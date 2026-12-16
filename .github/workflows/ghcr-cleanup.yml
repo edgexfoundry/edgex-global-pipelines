@@ -1,0 +1,133 @@
+name: GHCR Cleanup
+on:
+  workflow_call:
+    inputs:
+      dockerfiles:
+        description: Space-separated glob patterns of Dockerfiles whose images are cleaned up, same as go-docker-build.yml
+        type: string
+        default: Dockerfile cmd/*/Dockerfile
+      image-name:
+        description: Image name for the root Dockerfile, same as go-docker-build.yml
+        type: string
+        default: ''
+      keep:
+        description: Number of newest tagged versions to keep per package
+        type: number
+        default: 10
+      protected-tags:
+        description: Space-separated tags that are never deleted
+        type: string
+        default: latest main odessa palau
+      release-registry:
+        description: Registry of released images. A <sha>-<version> tag is kept until <version> is there
+        type: string
+        default: docker.io/edgexfoundry
+      dry-run:
+        description: Only print the versions that would be deleted
+        type: boolean
+        default: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Delete old versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PATTERNS: ${{ inputs.dockerfiles }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          KEEP: ${{ inputs.keep }}
+          PROTECTED_TAGS: ${{ inputs.protected-tags }}
+          RELEASE_REGISTRY: ${{ inputs.release-registry }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+
+          # Same image names as go-docker-build.yml
+          images=()
+          for f in $PATTERNS; do
+            [ -f "$f" ] || continue
+            if [ "$f" = Dockerfile ]; then
+              [ -n "$IMAGE_NAME" ] || { echo "::error::image-name is required for the root Dockerfile"; exit 1; }
+              images+=("$IMAGE_NAME")
+            else
+              images+=("$(basename "$(dirname "$f")")")
+            fi
+          done
+
+          # On its own line, so set -e stops on a failed lookup instead of falling back to the users endpoint
+          owner_type=$(gh api "users/$OWNER" --jq .type)
+          if [ "$owner_type" = Organization ]; then
+            base="orgs/$OWNER/packages/container"
+          else
+            base="users/$OWNER/packages/container"
+          fi
+          protected=$(jq -nc --arg t "$PROTECTED_TAGS" '$t | split(" ") | map(select(. != ""))')
+          # Untagged versions younger than this may belong to a build that has not merged yet
+          grace=$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)
+
+          # An image that hits an error is skipped, so the others are still cleaned up; the job fails at the end
+          failed=0
+          for image in "${images[@]}"; do
+            echo "::group::$image"
+            if ! versions=$(gh api --paginate "$base/$image/versions?per_page=100" \
+                --jq '.[] | {id, digest: .name, created_at, tags: .metadata.container.tags}' 2> gh.err | jq -sc 'sort_by(.created_at) | reverse'); then
+              if grep -q 'HTTP 404' gh.err; then
+                echo "::notice::$image: package not found, skip"
+              else
+                echo "::warning::$image: cannot list versions, skip: $(cat gh.err)"; failed=1
+              fi
+              echo "::endgroup::"; continue
+            fi
+
+            # Multi-arch indexes to keep: the newest $KEEP tagged ones, protected tags, unreleased <sha>-<version>
+            keep_indexes=$(jq -r --argjson n "$KEEP" --argjson p "$protected" '
+              [.[] | select(.tags | length > 0)] as $tagged
+              | ($tagged[:$n] + [$tagged[] | select(any(.tags[]; IN($p[])))]) | .[].digest' <<< "$versions")
+            while read -r digest version; do
+              if docker buildx imagetools inspect "$RELEASE_REGISTRY/$image:$version" > /dev/null 2>&1; then
+                echo "$version is released, $digest follows the keep rule"
+              else
+                keep_indexes+=$'\n'"$digest"
+              fi
+            done < <(jq -r '.[] | .digest as $d | .tags[] | capture("^[0-9a-f]{40}-(?<v>.+)$") | "\($d) \(.v)"' <<< "$versions")
+
+            # Keep the per-arch manifests of every kept index, or the multi-arch image breaks
+            keep=$(sort -u <<< "$keep_indexes")
+            inspect_ok=true
+            for digest in $keep; do
+              if ! manifests=$(docker buildx imagetools inspect --raw "ghcr.io/$OWNER/$image@$digest" | jq -r '.manifests[]?.digest'); then
+                inspect_ok=false; break
+              fi
+              keep+=$'\n'$manifests
+            done
+            if [ "$inspect_ok" != true ]; then
+              # Without the per-arch manifests of a kept index, deleting could break it
+              echo "::warning::$image: cannot inspect $digest, skip"; failed=1; echo "::endgroup::"; continue
+            fi
+            keep=$(jq -Rsc 'split("\n") | map(select(. != ""))' <<< "$keep")
+
+            # Process substitution, not a pipe, so the loop runs in this shell and can set failed
+            while read -r id digest created tags; do
+              echo "delete $digest $created ${tags:-<untagged>}"
+              [ "$DRY_RUN" = true ] && continue
+              if ! gh api -X DELETE "$base/$image/versions/$id" < /dev/null; then
+                echo "::warning::$image: failed to delete $digest"; failed=1
+              fi
+            done < <(jq -r --argjson keep "$keep" --arg grace "$grace" '.[]
+              | select(.digest | IN($keep[]) | not)
+              | select((.tags | length > 0) or .created_at < $grace)
+              | "\(.id) \(.digest) \(.created_at) \(.tags | join(","))"' <<< "$versions")
+            echo "::endgroup::"
+          done
+          exit "$failed"

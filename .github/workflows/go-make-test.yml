@@ -6,6 +6,10 @@ on:
         description: Space-separated apt packages to install before testing (e.g. libzmq3-dev)
         type: string
         default: ''
+      snyk-org:
+        description: Snyk organization. Empty uses the default organization of SNYK_TOKEN
+        type: string
+        default: ''
 
 jobs:
   test:
@@ -24,3 +28,48 @@ jobs:
       # Lint version comes from each repo's Makefile so CI matches local `make test`
       - run: make install-lint
       - run: make test
+      # Without CODECOV_TOKEN (e.g. PRs from forks) the action uploads tokenless
+      - uses: codecov/codecov-action@v7
+        with:
+          files: coverage.out
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # Scan Go dependencies: report only on PRs, monitor on pushes (same as Jenkins edgeXSnyk)
+  snyk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: snyk/actions/setup@v1
+      - env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ inputs.snyk-org }}
+          EVENT: ${{ github.event_name }}
+          PROJECT: ${{ github.repository }}:${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SNYK_TOKEN" ]; then
+            echo "::notice::SNYK_TOKEN is not available, skip Snyk"; exit 0
+          fi
+          args=()
+          [ -z "$SNYK_ORG" ] || args+=("--org=$SNYK_ORG")
+
+          if [ "$EVENT" = push ]; then
+            snyk monitor "${args[@]}" --project-name="$PROJECT"
+            exit 0
+          fi
+
+          curl -fsSL https://raw.githubusercontent.com/edgexfoundry/security-pipeline-policies/main/snyk/.snyk -o .snyk \
+            || echo "::warning::Could not download the global Snyk ignore policy"
+          rc=0
+          snyk test "${args[@]}" --policy-path=.snyk || rc=$?
+          # 1: vulnerabilities found, report only. 2 and up: Snyk failed
+          if [ "$rc" = 1 ]; then
+            echo "::warning::Snyk found vulnerabilities, see the log of this step"
+          elif [ "$rc" != 0 ]; then
+            exit "$rc"
+          fi

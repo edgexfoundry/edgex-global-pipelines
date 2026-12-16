@@ -6,6 +6,25 @@ on:
         description: Space-separated glob patterns of Dockerfiles to build, relative to the repo root
         type: string
         default: Dockerfile cmd/*/Dockerfile
+      image-name:
+        description: Image name for the root Dockerfile, required when push is true (defaults to the repo name otherwise). A Dockerfile under cmd/<name>/ is named <name>
+        type: string
+        default: ''
+      push:
+        description: Push multi-arch images to ghcr.io/<owner>/<image>
+        type: boolean
+        default: false
+      commit:
+        description: Commit to build (release build). Adds the <commit>-<version> tag instead of the branch and latest tags
+        type: string
+        default: ''
+      snyk-org:
+        description: Snyk organization. Empty uses the default organization of SNYK_TOKEN
+        type: string
+        default: ''
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
 
 jobs:
   discover:
@@ -13,35 +32,187 @@ jobs:
     permissions:
       contents: read
     outputs:
-      dockerfiles: ${{ steps.find.outputs.dockerfiles }}
+      targets: ${{ steps.find.outputs.targets }}
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          # Full history with tags only when pushing, to read the version tag. The string '0' is truthy
+          fetch-depth: ${{ inputs.push && '0' || '1' }}
       - id: find
         env:
           PATTERNS: ${{ inputs.dockerfiles }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          PUSH: ${{ inputs.push }}
         run: |
-          for f in $PATTERNS; do [ -f "$f" ] && echo "$f"; done \
-            | jq -Rnc '[inputs]' | sed 's/^/dockerfiles=/' >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          for f in $PATTERNS; do
+            [ -f "$f" ] || continue
+            if [ "$f" = Dockerfile ]; then
+              if [ -z "$IMAGE_NAME" ] && [ "$PUSH" = true ]; then
+                echo "::error::image-name is required to push the root Dockerfile" >&2; exit 1
+              fi
+              # A build that is not pushed only needs a name for the matrix and cache scope
+              image="${IMAGE_NAME:-${GITHUB_REPOSITORY#*/}}"
+            else
+              image=$(basename "$(dirname "$f")")
+            fi
+            jq -nc --arg dockerfile "$f" --arg image "$image" '{dockerfile: $dockerfile, image: $image}'
+          done | jq -sc . | sed 's/^/targets=/' >> "$GITHUB_OUTPUT"
+      - id: version
+        env:
+          PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # Highest version tag on HEAD, created by dev-tag.yml (or the release). versionsort.suffix
+          # sorts X.Y.Z-dev.N before X.Y.Z, so a release tag wins over a dev tag on the same commit.
+          VERSION=$(git -c versionsort.suffix=- tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          VERSION=${VERSION#v}
+          if [ -z "$VERSION" ] && [ "$PUSH" = true ]; then
+            echo "::error::HEAD has no version tag; run dev-tag.yml first"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
     needs: discover
-    if: needs.discover.outputs.dockerfiles != '[]'
-    runs-on: ubuntu-latest
+    if: needs.discover.outputs.targets != '[]'
+    runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
-        dockerfile: ${{ fromJSON(needs.discover.outputs.dockerfiles) }}
+        target: ${{ fromJSON(needs.discover.outputs.targets) }}
+        platform:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.discover.outputs.sha }}
+      - if: needs.discover.outputs.version != ''
+        env:
+          VERSION: ${{ needs.discover.outputs.version }}
+        run: echo -n "$VERSION" > VERSION
       - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: false
-          cache-from: type=gha,scope=${{ matrix.dockerfile }}
-          # Only non-PR runs (push to main) write the cache; PRs read main's cache
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}', matrix.dockerfile) || '' }}
+          file: ${{ matrix.target.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: |
+            git_sha=${{ needs.discover.outputs.sha }}
+            arch=${{ matrix.platform.arch }}
+            ${{ needs.discover.outputs.version != '' && format('version={0}', needs.discover.outputs.version) || '' }}
+          # No attestation manifests, so the multi-arch index only holds the two images
+          provenance: false
+          outputs: ${{ inputs.push && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, matrix.target.image) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=${{ matrix.target.dockerfile }}-${{ matrix.platform.arch }}
+          # Only non-PR runs write the cache; PRs read the cache of the base branch
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', matrix.target.dockerfile, matrix.platform.arch) || '' }}
+      - if: inputs.push
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+      - if: inputs.push
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          path: digests/*
+          retention-days: 1
+
+  merge:
+    needs: [discover, build]
+    if: inputs.push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.discover.outputs.targets) }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          # List the arches: with "-*", image "core" would also match the digests of "core-data"
+          pattern: digests-${{ matrix.target.image }}-{amd64,arm64}
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch tags
+        id: tags
+        working-directory: digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.target.image }}
+          SHA: ${{ needs.discover.outputs.sha }}
+          VERSION: ${{ needs.discover.outputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Same tags as edgeXDocker.getDockerTags, without the -arm64 images
+          tags=("$SHA" "$VERSION")
+          mutable=false
+          if [ -n "$COMMIT" ]; then
+            tags+=("$SHA-$VERSION")
+          else
+            # A build that finishes after a newer push must not move <branch> and latest back.
+            # The newer commit's own build moves them.
+            head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)
+            if [ "$head" = "$SHA" ]; then
+              mutable=true
+              tags+=("$BRANCH")
+              [ "$BRANCH" = main ] && tags+=(latest)
+            else
+              echo "::notice::$BRANCH has moved on to $head, skip the $BRANCH and latest tags"
+            fi
+          fi
+          echo "mutable=$mutable" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools create \
+            $(printf -- "-t $IMAGE:%s " "${tags[@]}") \
+            $(printf -- "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:$SHA"
+      # Monitor the main images in Snyk (replaces the Jenkins edgex-snyk-weekly job).
+      # Skipped for a release build and for a stale build, like the main tag
+      - if: github.ref_name == 'main' && steps.tags.outputs.mutable == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.discover.outputs.sha }}
+      - if: github.ref_name == 'main' && steps.tags.outputs.mutable == 'true'
+        uses: snyk/actions/setup@v1
+      - name: Snyk container monitor
+        if: github.ref_name == 'main' && steps.tags.outputs.mutable == 'true'
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ inputs.snyk-org }}
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.target.image }}
+          DOCKERFILE: ${{ matrix.target.dockerfile }}
+          SHA: ${{ needs.discover.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SNYK_TOKEN" ]; then
+            echo "::notice::SNYK_TOKEN is not available, skip Snyk"; exit 0
+          fi
+          args=()
+          [ -z "$SNYK_ORG" ] || args+=("--org=$SNYK_ORG")
+          # One Snyk project per image, updated by every main build
+          snyk container monitor "$IMAGE:$SHA" --file="$DOCKERFILE" --project-name="$IMAGE:main" "${args[@]}"
