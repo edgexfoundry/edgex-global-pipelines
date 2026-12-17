@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write # Codecov OIDC upload
     steps:
       - uses: actions/checkout@v7
       - if: inputs.apt-packages != ''
@@ -28,11 +29,12 @@ jobs:
       # Lint version comes from each repo's Makefile so CI matches local `make test`
       - run: make install-lint
       - run: make test
-      # Without CODECOV_TOKEN (e.g. PRs from forks) the action uploads tokenless
+      # Pushes and pull requests from the same repository authenticate with GitHub OIDC.
+      # Pull requests from forks get no OIDC token and upload tokenless
       - uses: codecov/codecov-action@v7
         with:
           files: coverage.out
-          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
 
   # Scan Go dependencies: report only on PRs, monitor on pushes (same as Jenkins edgeXSnyk)
   snyk:
