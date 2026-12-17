@@ -76,7 +76,7 @@ Notes:
 
 It has two jobs:
 
-- `test`: runs `make test` and uploads `coverage.out` to Codecov with `CODECOV_TOKEN`. Without the token (e.g. PRs from forks), the upload is tokenless. A failed upload does not fail the job.
+- `test`: runs `make test` and uploads `coverage.out` to Codecov. Pushes and pull requests from the same repository authenticate with GitHub OIDC. Pull requests from forks get no OIDC token and upload tokenless. A failed upload does not fail the job.
 - `snyk`: scans the Go dependencies. On a push it runs `snyk monitor --project-name=<owner>/<repo>:<branch>`, like the Jenkins `edgeXSnyk` stage. Otherwise it runs `snyk test` with the global ignore policy from [security-pipeline-policies](https://github.com/edgexfoundry/security-pipeline-policies/blob/main/snyk/.snyk). Found vulnerabilities are only reported as a warning; a Snyk error fails the job. Without `SNYK_TOKEN` the job skips the scan.
 
 ### Docker Build
@@ -119,6 +119,7 @@ jobs:
     secrets: inherit
     permissions:
       contents: read
+      id-token: write
   docker-build:
     uses: edgexfoundry/edgex-global-pipelines/.github/workflows/go-docker-build.yml@stable
     # Only for a root Dockerfile
@@ -149,6 +150,7 @@ jobs:
     secrets: inherit
     permissions:
       contents: read
+      id-token: write
   dev-tag:
     if: github.repository_owner == 'edgexfoundry' && github.event_name == 'push'
     uses: edgexfoundry/edgex-global-pipelines/.github/workflows/dev-tag.yml@stable
@@ -183,11 +185,13 @@ Notes:
 
 - The caller must grant `packages: write`, also for the PR check: a reusable workflow cannot get more permissions than its caller, and the run fails if they are missing. Pull requests from forks still get a read-only token.
 - Breaking change: earlier versions of `go-docker-build.yml` only needed `contents: read`. Add `packages: write` to existing PR check callers before `stable` moves to this version, or they fail to start.
+- The caller must grant `id-token: write` to `make-test`, also for the PR check, for the same reason. Pull requests from forks get no OIDC token and upload tokenless.
+- Breaking change: earlier versions of `go-make-test.yml` only needed `contents: read`. Add `id-token: write` to existing `make-test` callers before `stable` moves to this version, or they fail to start.
 - A repository with a root `Dockerfile` must set `image-name` when `push` is `true`.
 - Pushes to the same branch build one at a time. If several pushes queue up, only the newest pending build runs, and the skipped commits get no image. The workflow itself keeps `<branch>` and `latest` from moving back to an older commit.
 - With `push: true`, the commit must have a version tag, so run `dev-tag.yml` first (or tag the release) or the build fails.
 - A package is created in GHCR on the first push and linked to the repository that pushed it. A new package may be private: an org or package admin must set it to public.
-- `secrets: inherit` passes the org secrets `SNYK_TOKEN` and `CODECOV_TOKEN` to the reusable workflows. `go-make-test.yml` needs it also in the PR check, for `snyk test` and the Codecov upload. `go-docker-build.yml` needs it only with `push: true`, because its Snyk scan only runs after a push to `main`.
+- `secrets: inherit` passes the org secret `SNYK_TOKEN` to the reusable workflows. `go-make-test.yml` needs it also in the PR check, for `snyk test`. `go-docker-build.yml` needs it only with `push: true`, because its Snyk scan only runs after a push to `main`.
 - Only non-PR runs write the build cache. Pull requests read the cache of the base branch.
 
 ### GHCR Cleanup
