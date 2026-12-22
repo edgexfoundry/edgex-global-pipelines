@@ -1,0 +1,371 @@
+name: CD Release
+# Called by the release and release-lts branches of cd-management. Replaces the Jenkins edgeXRelease pipeline
+on:
+  workflow_call:
+    inputs:
+      files:
+        description: Space-separated glob patterns of release yaml files. Empty uses the files changed by the push or pull request
+        type: string
+        default: ''
+      dry-run:
+        description: Only print what would be pushed, triggered and published
+        type: boolean
+        default: true
+    secrets:
+      RELEASE_APP_CLIENT_ID:
+        description: Client ID of the GitHub App that writes to the released repositories. Not needed for a dry run
+        required: false
+      RELEASE_APP_PRIVATE_KEY:
+        description: Private key of the GitHub App. Not needed for a dry run
+        required: false
+      DOCKER_PASSWORD:
+        description: Docker Hub password. The user name is the DOCKER_USERNAME variable. Not needed for a dry run
+        required: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      releases: ${{ steps.releases.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: releases
+        name: Lint and collect the release yaml files
+        env:
+          FILES: ${{ inputs.files }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FILES" ]; then
+            files=$(ls -- $FILES)
+          elif git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+            files=$(git diff --name-only --diff-filter=d "$BASE...HEAD" -- 'release/*.yaml')
+          else
+            echo "::error::No base commit to compare with, set the files input"; exit 1
+          fi
+          if [ -z "$files" ]; then
+            echo "::notice::No release yaml changed"
+            echo "releases=[]" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "$files"
+          # Only the released files: older ones may have lint errors
+          yamllint -d relaxed $files
+
+          releases='[]'
+          for f in $files; do
+            release=$(yq -o=json '.' "$f")
+            errors=$(jq -r '
+              def check(ok; msg): if ok then empty else msg end;
+              (("name", "version", "releaseName", "releaseStream", "repo", "commitId") as $k | check(.[$k] | type == "string" and . != ""; "\($k) is missing or not a string")),
+              check((.version // "" | tostring) | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"); "version must be X.Y.Z"),
+              check((.commitId // "" | tostring) | test("^[0-9a-f]{40}$"); "commitId must be a full commit SHA"),
+              check((.repo // "" | tostring) | test("^https://github\\.com/[^/]+/[^/]+\\.git$"); "repo must be https://github.com/<owner>/<repo>.git"),
+              (if .dockerImages == true then
+                check((.docker // []) | length > 0; "docker is missing"),
+                ((.docker // [])[] |
+                  check(.image // "" | test("^ghcr\\.io/edgexfoundry/[^/:]+$"); "docker image must be ghcr.io/edgexfoundry/<image>: \(.image)"),
+                  check((.destination // []) | length > 0; "destination is missing: \(.image)"),
+                  ((.destination // [])[] | . as $d | check(test("^docker\\.io/edgexfoundry/[^/:]+$"); "destination must be docker.io/edgexfoundry/<image>: \($d)")))
+              else empty end),
+              (if .apiInfo then check(.apiInfo.nextReleaseVersion; "apiInfo.nextReleaseVersion is missing") else empty end)
+            ' <<< "$release")
+            if [ -n "$errors" ]; then
+              while read -r e; do echo "::error file=$f::$e"; done <<< "$errors"; exit 1
+            fi
+            if jq -e '.docs == true' <<< "$release" > /dev/null; then
+              echo "::warning file=$f::docs is not supported by this workflow and is ignored"
+            fi
+            releases=$(jq -c --argjson r "$release" '. + [$r]' <<< "$releases")
+          done
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: ${{ matrix.release.name }} ${{ matrix.release.version }}${{ inputs.dry-run && ' (dry run)' || '' }}
+    needs: prepare
+    if: needs.prepare.outputs.releases != '[]'
+    runs-on: ubuntu-latest
+    # The GitHub App token expires after one hour
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.prepare.outputs.releases) }}
+    env:
+      DRY_RUN: ${{ inputs.dry-run }}
+      RELEASE: ${{ toJSON(matrix.release) }}
+      VERSION: ${{ matrix.release.version }}
+      COMMIT: ${{ matrix.release.commitId }}
+      LTS: ${{ matrix.release.lts == true }}
+      STREAM: ${{ matrix.release.releaseStream }}
+      # The branch that is released, also the name of its version file on the semver branch
+      BRANCH: ${{ matrix.release.lts == true && matrix.release.releaseName || matrix.release.releaseStream }}
+    steps:
+      - id: repo
+        run: |
+          repo=$(jq -r '.repo | ltrimstr("https://github.com/") | rtrimstr(".git")' <<< "$RELEASE")
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          echo "full=$repo" >> "$GITHUB_OUTPUT"
+          echo "owner=${repo%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${repo#*/}" >> "$GITHUB_OUTPUT"
+      - id: app-token
+        if: ${{ !inputs.dry-run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ steps.repo.outputs.owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+      # GITHUB_TOKEN can read public repositories, which is enough for a dry run
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.repo.outputs.full }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          fetch-depth: 0
+
+      # Everything that can be checked is checked before the first push
+      - name: Check the release
+        id: check
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          has() { git rev-parse -q --verify "$1^{commit}" > /dev/null; }
+
+          has "$COMMIT" || fail "commit $COMMIT not found in $REPO"
+          create_branch=false
+          base=$BRANCH
+          if [ "$LTS" = true ] && ! has "origin/$BRANCH"; then
+            create_branch=true
+            base=$STREAM
+          fi
+          has "origin/$base" || fail "branch $base not found in $REPO"
+          git merge-base --is-ancestor "$COMMIT" "origin/$base" || fail "commit $COMMIT is not on branch $base"
+          if [ "$create_branch" = true ]; then
+            echo "First LTS release: create branch $BRANCH from $COMMIT ($STREAM)"
+          else
+            echo "Release from the existing branch $BRANCH"
+          fi
+
+          tagged=false
+          if has "refs/tags/v$VERSION"; then
+            [ "$(git rev-parse "v$VERSION^{commit}")" = "$COMMIT" ] || fail "tag v$VERSION already exists on another commit"
+            tagged=true
+          fi
+          if jq -e '.gitTag == true' <<< "$RELEASE" > /dev/null; then
+            has origin/semver || fail "semver branch not found in $REPO"
+          elif [ "$tagged" = false ] && jq -e '.dockerImages == true' <<< "$RELEASE" > /dev/null; then
+            fail "gitTag is not true and tag v$VERSION does not exist, so the images cannot be built"
+          fi
+          if jq -e '.dockerImages == true' <<< "$RELEASE" > /dev/null; then
+            # LTS branches may not have build.yml, so it always runs from main with the commit input
+            build=$(git show origin/main:.github/workflows/build.yml 2> /dev/null || true)
+            grep -q workflow_dispatch <<< "$build" \
+              || fail "$REPO has no .github/workflows/build.yml with workflow_dispatch on main"
+            # build.yml only gets the commit, and go-docker-build.yml uses the highest release tag on it
+            highest=$({ git tag --points-at "$COMMIT"; echo "v$VERSION"; } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+            [ "$highest" = "v$VERSION" ] || fail "commit $COMMIT also has the higher release tag $highest, so the images would be built as $highest"
+          fi
+          if git cat-file -e "$COMMIT:vendor/modules.txt" 2> /dev/null; then
+            # A vendor directory that does not match go.mod breaks the build after the tag is pushed
+            git worktree add -q --detach .release "$COMMIT"
+            (cd .release && go list -mod=vendor ./... > /dev/null) \
+              || fail "vendor of $COMMIT does not match go.mod, run 'make vendor' on branch $base and release that commit"
+            git worktree remove --force .release
+          fi
+          echo "create-branch=$create_branch" >> "$GITHUB_OUTPUT"
+          echo "tagged=$tagged" >> "$GITHUB_OUTPUT"
+
+      - name: Push the tag, the LTS branch and the semver versions
+        if: matrix.release.gitTag == true || steps.check.outputs.create-branch == 'true'
+        env:
+          GIT_TAG: ${{ matrix.release.gitTag == true }}
+          CREATE_BRANCH: ${{ steps.check.outputs.create-branch }}
+          TAGGED: ${{ steps.check.outputs.tagged }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898729+github-actions[bot]@users.noreply.github.com"
+
+          refs=()
+          if [ "$TAGGED" = true ]; then
+            echo "::notice::v$VERSION already exists on $COMMIT, skip the tag"
+          elif [ "$GIT_TAG" = true ]; then
+            git tag -a "v$VERSION" -m "v$VERSION" "$COMMIT"
+            refs+=("refs/tags/v$VERSION")
+            # On by default. Not an expression: there a missing value equals false
+            if jq -e '.createVanityTag != false' <<< "$RELEASE" > /dev/null; then
+              vanity="v${VERSION%.*}"
+              git tag -f -a "$vanity" -m "update $vanity to v$VERSION" "$COMMIT"
+              refs+=("+refs/tags/$vanity")
+            fi
+          fi
+          # The push of a new LTS branch starts its dev build, and dev-tag.yml skips because the commit already has a tag
+          [ "$CREATE_BRANCH" = false ] || refs+=("$COMMIT:refs/heads/$BRANCH")
+          # Everything is pushed together, so nothing is left to do for an existing tag and branch
+          [ "${#refs[@]}" -gt 0 ] || exit 0
+
+          # Repositories without dev tags have no semver branch
+          if ! git rev-parse -q --verify origin/semver > /dev/null; then
+            echo "git push --atomic origin ${refs[*]}"
+            [ "$DRY_RUN" = false ] || exit 0
+            git push --atomic origin "${refs[@]}"; exit 0
+          fi
+
+          IFS=. read -r major minor patch <<< "$VERSION"
+          git worktree add -q -B semver .semver origin/semver
+          for attempt in 1 2 3; do
+            # Same as "git semver bump pre --prefix=dev" on a release version
+            next="$major.$minor.$((patch+1))-dev.1"
+            if [ "$CREATE_BRANCH" = true ]; then
+              # Both branches would create the same dev tags if $STREAM stayed on the minor version of the LTS branch.
+              # So the LTS branch continues the version of $STREAM if that is higher, and $STREAM moves to the next minor
+              stream=$(cat ".semver/$STREAM" 2> /dev/null || true)
+              if [[ "$stream" == "$major.$minor."* ]]; then
+                next=$(printf '%s\n' "$next" "$stream" | sort -V | tail -n1)
+                echo "semver:$STREAM: $stream -> $major.$((minor+1)).0-dev.1"
+                echo -n "$major.$((minor+1)).0-dev.1" > ".semver/$STREAM"
+              fi
+              # $STREAM may have used dev tags of this version before it was moved by hand
+              dev="${next%-dev.*}-dev"
+              last=$(git tag --list "v$dev.*" | sort -V | tail -n1)
+              [ -z "$last" ] || next=$(printf '%s\n' "$next" "$dev.$((${last##*.}+1))" | sort -V | tail -n1)
+            fi
+            echo "semver:$BRANCH: $(cat ".semver/$BRANCH" 2> /dev/null || echo '<new>') -> $next"
+            echo -n "$next" > ".semver/$BRANCH"
+            git -C .semver add .
+            git -C .semver diff --cached --quiet || git -C .semver commit -q -m "semver($BRANCH): $next"
+
+            echo "git push --atomic origin semver ${refs[*]}"
+            [ "$DRY_RUN" = false ] || exit 0
+            if git push --atomic origin semver "${refs[@]}"; then exit 0; fi
+            # dev-tag.yml may have pushed to the semver branch in the meantime
+            echo "::warning::Push attempt $attempt failed"
+            sleep 5
+            git fetch -q origin +refs/heads/semver:refs/remotes/origin/semver
+            git -C .semver reset -q --hard origin/semver
+          done
+          echo "::error::Could not push the release"; exit 1
+
+      - name: Build the images
+        if: matrix.release.dockerImages == true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          set -euo pipefail
+          missing=false
+          for image in $(jq -r '.docker[].image' <<< "$RELEASE"); do
+            docker buildx imagetools inspect "$image:$COMMIT-$VERSION" > /dev/null 2>&1 || missing=true
+          done
+          if [ "$missing" = false ]; then
+            echo "::notice::All images of $COMMIT-$VERSION are already built, skip"; exit 0
+          fi
+          echo "Trigger build.yml of $REPO on main with commit=$COMMIT"
+          [ "$DRY_RUN" = false ] || exit 0
+
+          run=$(gh api -X POST "repos/$REPO/actions/workflows/build.yml/dispatches" \
+            -f ref=main -f "inputs[commit]=$COMMIT" -F return_run_details=true)
+          id=$(jq -er .workflow_run_id <<< "$run")
+          echo "Wait for $(jq -r .html_url <<< "$run")"
+          # Ends with the job timeout
+          while true; do
+            sleep 30
+            status=$(gh api "repos/$REPO/actions/runs/$id" --jq '"\(.status) \(.conclusion)"') || continue
+            case "$status" in
+              "completed success") echo "Build succeeded"; exit 0 ;;
+              completed*) echo "::error::Build failed: $status"; exit 1 ;;
+            esac
+          done
+
+      - uses: docker/login-action@v4
+        if: matrix.release.dockerImages == true && !inputs.dry-run
+        with:
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish the images to Docker Hub
+        if: matrix.release.dockerImages == true
+        env:
+          FORCE: ${{ matrix.release.dockerForce == true }}
+        run: |
+          set -euo pipefail
+          while read -r image destination; do
+            source="$image:$COMMIT-$VERSION"
+            target="$destination:$VERSION"
+            if out=$(docker buildx imagetools inspect "$target" 2>&1); then
+              if [ "$FORCE" = false ]; then
+                echo "::warning::$target already exists and dockerForce is not set, skip"; continue
+              fi
+              echo "$target already exists, overwrite it"
+            elif ! grep -qiE 'not found|denied|insufficient_scope|authorization failed' <<< "$out"; then
+              # Docker Hub also answers "denied" for a repository that does not exist
+              echo "::error::Cannot check $target: $out"; exit 1
+            fi
+            echo "docker buildx imagetools create -t $target $source"
+            [ "$DRY_RUN" = false ] || continue
+            docker buildx imagetools create -t "$target" "$source"
+          done < <(jq -r '.docker[] | .image as $i | .destination[] | "\($i) \(.)"' <<< "$RELEASE")
+
+      # The pushed tag starts release.yml of the repository
+      - name: Check the GitHub Release
+        if: matrix.release.gitTag == true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$COMMIT:.github/workflows/release.yml" 2> /dev/null; then
+            echo "::warning::$COMMIT has no release.yml, so no GitHub Release is created"; exit 0
+          fi
+          echo "release.yml of $REPO creates the GitHub Release v$VERSION"
+          [ "$DRY_RUN" = false ] || exit 0
+          for _ in $(seq 10); do
+            if gh release view "v$VERSION" -R "$REPO" --json url --jq .url; then exit 0; fi
+            sleep 30
+          done
+          echo "::error::GitHub Release v$VERSION not found, check the release.yml run of $REPO"; exit 1
+
+      - name: Open the OpenAPI version PR
+        if: matrix.release.apiInfo
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          NEXT: ${{ matrix.release.apiInfo.nextReleaseVersion }}
+          REVIEWERS: ${{ matrix.release.apiInfo.reviewers }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898729+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin
+          # In the dry run of a first LTS release the branch does not exist yet
+          start="origin/$BRANCH"
+          git rev-parse -q --verify "$start" > /dev/null || start=$COMMIT
+          head="$BRANCH-openapi-$NEXT"
+          title="ci: automated version changes for OpenAPI version: [$NEXT]"
+
+          git checkout -q -B "$head" "$start"
+          if ! ls openapi/*.yaml > /dev/null 2>&1; then
+            echo "::notice::$REPO has no openapi/*.yaml, skip"; exit 0
+          fi
+          sed -E -i "s|  version: (.*)|  version: $NEXT|g" openapi/*.yaml
+          if git diff --quiet; then
+            echo "::notice::The OpenAPI version is already $NEXT, skip"; exit 0
+          fi
+          git diff
+          echo "Open PR '$title' from $head to $BRANCH"
+          [ "$DRY_RUN" = false ] || exit 0
+
+          if [ -n "$(gh pr list -R "$REPO" --head "$head" --state all --json number --jq '.[].number')" ]; then
+            echo "::notice::A PR from $head already exists, skip"; exit 0
+          fi
+          git commit -q -s -m "$title" -- openapi
+          git push -f origin "$head"
+          url=$(gh pr create -R "$REPO" --base "$BRANCH" --head "$head" --title "$title" \
+            --body "This PR updates the OpenAPI version to the next release version $NEXT")
+          echo "$url"
+          # A team reviewer or a missing label must not fail a finished release
+          gh pr edit "$url" --add-label ci,documentation || echo "::warning::Could not add the labels to $url"
+          if [ -n "$REVIEWERS" ]; then
+            gh pr edit "$url" --add-reviewer "$REVIEWERS" || echo "::warning::Could not request a review from $REVIEWERS on $url"
+          fi
