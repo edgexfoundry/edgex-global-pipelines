@@ -64,15 +64,24 @@ jobs:
       - id: version
         env:
           PUSH: ${{ inputs.push }}
+          COMMIT: ${{ inputs.commit }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # Highest version tag on HEAD, created by dev-tag.yml (or the release). versionsort.suffix
           # sorts X.Y.Z-dev.N before X.Y.Z, so a release tag wins over a dev tag on the same commit.
-          VERSION=$(git -c versionsort.suffix=- tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          TAGS=$(git -c versionsort.suffix=- tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname)
+          # An LTS release can be on a main commit that also has a higher dev tag, e.g. v4.0.2 and
+          # v4.1.0-dev.23. A release build only uses release tags, a branch other than main prefers them.
+          RELEASE_TAGS=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$TAGS" || true)
+          if [ -n "$COMMIT" ] || { [ "$BRANCH" != main ] && [ -n "$RELEASE_TAGS" ]; }; then
+            TAGS=$RELEASE_TAGS
+          fi
+          VERSION=$(head -n1 <<< "$TAGS")
           VERSION=${VERSION#v}
           if [ -z "$VERSION" ] && [ "$PUSH" = true ]; then
-            echo "::error::HEAD has no version tag; run dev-tag.yml first"; exit 1
+            echo "::error::HEAD has no version tag; run dev-tag.yml first, or create the release tag for a release build"; exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
