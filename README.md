@@ -207,7 +207,7 @@ A real release needs these in cd-management. A dry run needs none of them:
 
 | Name | Type | Description |
 |------|------|-------------|
-| `RELEASE_APP_CLIENT_ID`, `RELEASE_APP_PRIVATE_KEY` | secret | GitHub App installed on every released repository, with write access to contents, pull requests and actions |
+| `RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY` | secret | GitHub App installed on every released repository, with write access to contents, pull requests and actions |
 | `DOCKER_USERNAME` | variable | Docker Hub user |
 | `DOCKER_PASSWORD` | secret | Docker Hub password |
 
