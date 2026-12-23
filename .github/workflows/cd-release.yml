@@ -12,8 +12,8 @@ on:
         type: boolean
         default: true
     secrets:
-      RELEASE_APP_CLIENT_ID:
-        description: Client ID of the GitHub App that writes to the released repositories. Not needed for a dry run
+      RELEASE_APP_ID:
+        description: ID of the GitHub App that writes to the released repositories. Not needed for a dry run
         required: false
       RELEASE_APP_PRIVATE_KEY:
         description: Private key of the GitHub App. Not needed for a dry run
@@ -117,7 +117,8 @@ jobs:
         if: ${{ !inputs.dry-run }}
         uses: actions/create-github-app-token@v3
         with:
-          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          # Also accepts the App ID, the app-id input is deprecated
+          client-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ steps.repo.outputs.owner }}
           repositories: ${{ steps.repo.outputs.name }}
